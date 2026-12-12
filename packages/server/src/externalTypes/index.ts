@@ -43,6 +43,7 @@ export type {
   ApolloConfig,
   PersistedQueryOptions,
   CSRFPreventionOptions,
+  BatchOptions,
   ApolloServerOptionsWithSchema,
   ApolloServerOptionsWithTypeDefs,
   ApolloServerOptionsWithStaticSchema,

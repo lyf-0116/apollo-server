@@ -135,6 +135,53 @@ This solution uses the `scanIterator` function (which uses the `SCAN` Redis func
 
 The `deleteByPrefix` method can be added to your context object and then executed in your mutation resolvers to remove certain operations from the cache.
 
+## Built-in invalidation
+
+The Full Response Cache plugin can evict affected entries itself, so queries reflect changed data immediately instead of waiting for their TTL. Each cached response is tagged with the GraphQL types and fields its resolvers touched.
+
+### Automatic invalidation after mutations
+
+On a successful mutation the plugin invalidates the cached responses for the entities the mutation affected. Because a mutation field name does not generically map to a query field name, provide an `invalidationForMutation` hook that returns the affected query entities:
+
+```ts
+ApolloServerPluginResponseCache({
+  async invalidationForMutation(requestContext) {
+    const fields = requestContext.operation!.selectionSet.selections
+      .filter((s) => s.kind === 'Field')
+      .map((s) => ('name' in s ? s.name.value : ''));
+    if (fields.includes('updateThing')) {
+      return [{ typeName: 'Query', fieldName: 'thing' }];
+    }
+    return [];
+  },
+});
+```
+
+Set `invalidateOnMutation: false` to opt out of automatic invalidation.
+
+### Manual invalidation
+
+The plugin also exposes an invalidation handle on the request context under the exported `responseCacheInvalidationSymbol`, which is handy inside a mutation resolver that writes through an external system:
+
+```ts
+import { responseCacheInvalidationSymbol } from '@apollo/server-plugin-response-cache';
+
+const resolvers = {
+  Mutation: {
+    async updateThing(_root, args, context) {
+      await db.save(args);
+      const cache = context[responseCacheInvalidationSymbol];
+      await cache.invalidate({ typeName: 'Query', fieldName: 'thing' });
+      // Or remove every cached response:
+      // await cache.invalidateAll();
+      return args;
+    },
+  },
+};
+```
+
+A field-level invalidation (`{ typeName, fieldName }`) only removes responses that read that exact field; a type-level invalidation (`{ typeName }`) removes every response that read the type.
+
 ## Final thoughts
 
 Either of the eviction solutions mentioned above should be used with caution. Make sure you have an understanding of the sorts of effects that your setup will have on your cache. Its a good idea to monitor your caching server when testing your different use cases to ensure that you aren't overloading your cache.

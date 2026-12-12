@@ -69,6 +69,23 @@ If you send a batched request, Apollo Server responds with a corresponding array
 
 > Note: If multiple operations in a request try to set the same HTTP response header ([via error extensions or plugins](../data/errors#setting-http-status-code-and-headers)), headers from later operations will take precedence on a per-header basis.
 
+#### Per-operation timeouts
+
+Operations in a batch always run concurrently, each with its own independent timer. You can cap how long a single operation may run with the `batch.operationTimeoutMs` option:
+
+```ts
+const server = new ApolloServer({
+  typeDefs,
+  resolvers,
+  allowBatchedHttpRequests: true,
+  batch: {
+    operationTimeoutMs: 5000, // highlight-line
+  },
+});
+```
+
+When an operation exceeds the budget it is aborted and its slot in the response array contains a `BAD_REQUEST` timeout error; the other operations keep their own timers and complete normally. One slow operation therefore cannot extend or consume the timeout budget of any sibling operation in the batch. Leave the option unset to keep the default behavior of no server-side per-operation timeout.
+
 ## GET requests
 
 Apollo Server also accepts `GET` requests for queries (but not mutations). With a `GET` request, query details (`query`, `operationName`, `variables`) are provided as URL query parameters. The `variables` option is a URL-escaped JSON object.

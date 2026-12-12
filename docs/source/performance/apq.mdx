@@ -223,6 +223,32 @@ const server = new ApolloServer({
 
 As with the default behavior of the in-memory cache, this leaves APQs in the cache until they are overwritten by the cache's standard eviction policy.
 
+## Registry-only (whitelist) mode
+
+By default, APQ lets any client register a new operation at runtime: a request that includes both the query text and its hash is executed and stored in one round trip. If you want the persisted-query registry to act as a strict **whitelist** of allowed operations, set `allowUnregisteredQueries` to `false`:
+
+```ts
+const server = new ApolloServer({
+  typeDefs,
+  resolvers,
+  persistedQueries: {
+    // highlight-start
+    allowUnregisteredQueries: false,
+    // highlight-end
+  },
+});
+```
+
+In this mode:
+
+- A hashed request whose operation is not in the registry fails with `PERSISTED_QUERY_NOT_FOUND`.
+- A request that includes a full `query` string is also rejected unless the matching operation is already registered; unregistered operations are never executed or registered on the fly.
+- Populate the registry out of band (at startup, from a build step, or a deployment pipeline) by writing the query text to your cache under its `apq:`-prefixed SHA-256 hash.
+
+## Durable registry across restarts
+
+Registry writes are awaited before a registering response completes, and concurrent registrations of the same hash are coalesced into a single cache write, so a batch of a dozen operations adds at most one registry round-trip. To make the registry survive server restarts, back `persistedQueries.cache` (or the top-level `cache`) with a durable `KeyValueCache` implementation (such as Redis) rather than the default in-memory cache. With a durable backend, restarting the server leaves every registered operation in place and clients do not need to re-register.
+
 ## Disabling APQ
 
 You can disable APQ entirely by setting the `persistedQueries` attribute to `false` in the `ApolloServer` constructor options:

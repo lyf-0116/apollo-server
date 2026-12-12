@@ -60,6 +60,30 @@ export interface PersistedQueryOptions {
    * simply expire.
    */
   ttl?: number | null;
+  /**
+   * Enables persisted-query whitelist (registry-only) mode.
+   *
+   * By default, Apollo Server implements Automatic Persisted Queries (APQ):
+   * a client may register a brand-new operation by sending its full query
+   * text alongside its `persistedQuery` extension, and the operation is
+   * executed immediately while being stored in the cache for later use.
+   *
+   * Set this to `true` to turn the persisted-query cache into a strict
+   * whitelist. Operations that have not been registered ahead of time are
+   * rejected with a `PERSISTED_QUERY_NOT_FOUND` error instead of being
+   * executed:
+   * - A request with only a `persistedQuery` extension whose hash is not in
+   *   the cache is rejected (this was already the case).
+   * - A request that carries a full `query` string is only executed if the
+   *   same operation is already present in the persisted-query cache; an
+   *   unregistered query is rejected and is never registered on the fly.
+   *
+   * Populate the whitelist out of band (e.g. at startup or through a deploy
+   * pipeline) by writing entries to the configured `cache` keyed by the
+   * SHA-256 hash of the query string. Pair this with a durable cache backend
+   * so that the registry survives server restarts.
+   */
+  allowUnregisteredQueries?: boolean;
 }
 
 export interface CSRFPreventionOptions {
@@ -78,6 +102,24 @@ export interface CSRFPreventionOptions {
   requestHeaders?: string[];
 }
 
+export interface BatchOptions {
+  /**
+   * Per-operation timeout in milliseconds.
+   *
+   * Each operation in a batch runs concurrently and gets its own independent
+   * timeout: when a single operation exceeds this budget it is aborted and
+   * receives a `REQUEST_ABORTED` error in its slot of the batch response,
+   * while the other operations keep running with their own timers untouched.
+   * A slow operation therefore can no longer consume the timeout budget of
+   * the rest of the batch.
+   *
+   * Leave this unset (the default) to keep the historical behavior of no
+   * server-side per-operation timeout; only the client disconnecting (the
+   * request's own `AbortSignal`) aborts execution.
+   */
+  operationTimeoutMs?: number;
+}
+
 interface ApolloServerOptionsBase<TContext extends BaseContext> {
   formatError?: (
     formattedError: GraphQLFormattedError,
@@ -90,6 +132,11 @@ interface ApolloServerOptionsBase<TContext extends BaseContext> {
   includeStacktraceInErrorResponses?: boolean;
   logger?: Logger;
   allowBatchedHttpRequests?: boolean;
+  /**
+   * Options controlling how individual operations inside a batched HTTP
+   * request are executed.
+   */
+  batch?: BatchOptions;
   stringifyResult?: (
     value: FormattedExecutionResult,
   ) => string | Promise<string>;

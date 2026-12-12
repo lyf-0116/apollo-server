@@ -1605,6 +1605,74 @@ export function defineIntegrationTestSuiteHttpServerTests(
         });
       }, 3000); // this test will fail due to timeout if running serially.
 
+      it('isolates a per-operation timeout to its own batch slot', async () => {
+        const app = await createApp({
+          schema,
+          allowBatchedHttpRequests: true,
+          batch: { operationTimeoutMs: 100 },
+        });
+
+        const started = Date.now();
+        const res = await request(app)
+          .post('/')
+          .send([
+            // This operation exceeds the per-operation timeout.
+            {
+              query:
+                'query slow($delay: Int!) { testStringWithDelay(delay: $delay) }',
+              variables: { delay: 400 },
+            },
+            // These operations are well within the timeout and must complete
+            // normally even though a sibling timed out.
+            { query: '{ testString }' },
+            {
+              query:
+                'query fast($delay: Int!) { testStringWithDelay(delay: $delay) }',
+              variables: { delay: 10 },
+            },
+          ]);
+        const elapsed = Date.now() - started;
+
+        expect(res.status).toEqual(200);
+        expect(res.body).toHaveLength(3);
+
+        // The slow operation gets an error in its own slot...
+        expect(res.body[0].data).toBeUndefined();
+        expect(res.body[0].errors[0].message).toMatch(/timed out/);
+
+        // ...while the siblings are unaffected.
+        expect(res.body[1].data).toEqual({ testString: 'it works' });
+        expect(res.body[1].errors).toBeUndefined();
+        expect(res.body[2].data).toEqual({ testStringWithDelay: 'it works' });
+        expect(res.body[2].errors).toBeUndefined();
+
+        // The whole batch returns as soon as the fastest operations finish
+        // plus the 100ms timeout, not after the slow operation's 400ms.
+        expect(elapsed).toBeLessThan(350);
+      });
+
+      it('does not time out operations when no batch timeout is configured', async () => {
+        const app = await createApp({
+          schema,
+          allowBatchedHttpRequests: true,
+        });
+
+        const res = await request(app)
+          .post('/')
+          .send([
+            {
+              query:
+                'query slow($delay: Int!) { testStringWithDelay(delay: $delay) }',
+              variables: { delay: 150 },
+            },
+            { query: '{ testString }' },
+          ]);
+
+        expect(res.status).toEqual(200);
+        expect(res.body[0].data).toEqual({ testStringWithDelay: 'it works' });
+        expect(res.body[1].data).toEqual({ testString: 'it works' });
+      });
+
       it('disables batch requests by default', async () => {
         const app = await createApp();
 

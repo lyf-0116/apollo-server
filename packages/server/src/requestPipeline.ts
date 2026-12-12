@@ -137,7 +137,7 @@ export async function processGraphQLRequest<TContext extends BaseContext>(
     queryHash = extensions.persistedQuery.sha256Hash;
 
     if (query === undefined) {
-      query = await internals.persistedQueries.cache.get(queryHash);
+      query = await internals.persistedQueries.registry.get(queryHash);
       if (query) {
         requestContext.metrics.persistedQueryHit = true;
       } else {
@@ -158,14 +158,37 @@ export async function processGraphQLRequest<TContext extends BaseContext>(
         ]);
       }
 
-      // We won't write to the persisted query cache until later.
-      // Deferring the writing gives plugins the ability to "win" from use of
-      // the cache, but also have their say in whether or not the cache is
-      // written to (by interrupting the request with an error).
-      requestContext.metrics.persistedQueryRegister = true;
+      // In whitelist mode the registry is the only thing allowed to decide
+      // which operations run: an operation that isn't already registered is
+      // rejected outright instead of being registered (and executed) on the
+      // fly.
+      if (internals.persistedQueries.allowUnregisteredQueries === false) {
+        const registeredQuery =
+          await internals.persistedQueries.registry.get(queryHash);
+        if (!registeredQuery) {
+          return await sendErrorResponse([new PersistedQueryNotFoundError()]);
+        }
+        requestContext.metrics.persistedQueryHit = true;
+      } else {
+        // We won't write to the persisted query cache until later.
+        // Deferring the writing gives plugins the ability to "win" from use of
+        // the cache, but also have their say in whether or not the cache is
+        // written to (by interrupting the request with an error).
+        requestContext.metrics.persistedQueryRegister = true;
+      }
     }
   } else if (query) {
     queryHash = computeQueryHash(query);
+    // Whitelist mode only runs operations that identify themselves through a
+    // persisted-query extension and are present in the registry. A bare query
+    // string cannot be matched against the registry by the caller's contract,
+    // so refuse it rather than letting it bypass the whitelist.
+    if (
+      internals.persistedQueries &&
+      internals.persistedQueries.allowUnregisteredQueries === false
+    ) {
+      return await sendErrorResponse([new PersistedQueryNotFoundError()]);
+    }
   } else {
     return await sendErrorResponse([
       new BadRequestError(
@@ -350,27 +373,27 @@ export async function processGraphQLRequest<TContext extends BaseContext>(
 
   // Now that we've gone through the pre-execution phases of the request
   // pipeline, and given plugins appropriate ability to object (by throwing
-  // an error) and not actually write, we'll write to the cache if it was
-  // determined earlier in the request pipeline that we should do so.
+  // an error) and not actually write, we'll register the query if it was
+  // determined earlier in the request pipeline that we should do so. The
+  // write is awaited (and coalesced per hash by the registry) so that a
+  // durable-backed registry is guaranteed to contain the operation by the
+  // time the response is sent; otherwise a restart right after registration
+  // would force every client to register again.
   if (
     requestContext.metrics.persistedQueryRegister &&
     internals.persistedQueries
   ) {
-    // While it shouldn't normally be necessary to wrap this `Promise` in a
-    // `Promise.resolve` invocation, it seems that the underlying cache store
-    // is returning a non-native `Promise` (e.g. Bluebird, etc.).
-    const ttl = internals.persistedQueries?.ttl;
-    Promise.resolve(
-      internals.persistedQueries.cache.set(
-        queryHash,
-        query,
-        // Explicitly checking for `undefined` which means "not set" vs 0 or
-        // null which means "no TTL".
-        ttl !== undefined
-          ? { ttl: internals.persistedQueries?.ttl }
-          : undefined,
-      ),
-    ).catch(server.logger.warn.bind(server.logger));
+    try {
+      await internals.persistedQueries.registry.register(queryHash, query);
+    } catch (err: unknown) {
+      // The registry already logged the failure; execution still proceeds so
+      // a cache backend hiccup doesn't turn a valid request into an error.
+      server.logger.warn(
+        `Persisted query registration failed for ${queryHash}: ${
+          ensureError(err).message
+        }`,
+      );
+    }
   }
 
   const responseFromPlugin = await invokeHooksUntilDefinedAndNonNull(

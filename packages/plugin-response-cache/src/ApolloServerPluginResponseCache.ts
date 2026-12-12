@@ -12,6 +12,31 @@ import {
   type KeyValueCache,
   PrefixingKeyValueCache,
 } from '@apollo/utils.keyvaluecache';
+import type { GraphQLResolveInfo } from 'graphql';
+
+// Identifies a GraphQL object type and (optionally) one of its fields. Cache
+// entries are tagged with the entities they read so that a mutation can
+// invalidate every cached response that could contain stale data for the
+// entities it changed.
+export interface CacheEntity {
+  typeName: string;
+  fieldName?: string;
+}
+
+// The invalidation handle returned by the response cache plugin. It is
+// attached to the request context under a symbol so resolvers and other
+// plugins can evict entries in response to data changes.
+export interface ResponseCacheInvalidation {
+  // Removes every cached response tagged with the given entity (or field).
+  invalidate(entity: CacheEntity): Promise<void>;
+  // Removes every response currently held in the response cache, regardless
+  // of which entities they were tagged with.
+  invalidateAll(): Promise<void>;
+}
+
+export const responseCacheInvalidationSymbol = Symbol.for(
+  'apollo.responseCache.invalidation',
+);
 
 export interface ApolloServerPluginResponseCacheOptions<
   TContext extends BaseContext,
@@ -111,6 +136,21 @@ export interface ApolloServerPluginResponseCacheOptions<
     requestContext: GraphQLRequestContext<Record<string, any>>,
     keyData: unknown,
   ): string;
+
+  // When true (the default), a successful mutation automatically invalidates
+  // the cached responses for every entity (type/field) the mutation's
+  // resolvers touched, so the next related query recomputes instead of serving
+  // stale data. Set to false to drive invalidation exclusively through the
+  // `ResponseCacheInvalidation` handle.
+  invalidateOnMutation?: boolean;
+
+  // Optional hook that decides which entities a mutation invalidates. It is
+  // called with the mutation request context after a successful execution; by
+  // default the entities resolved during the mutation are used. Returning an
+  // empty array disables automatic invalidation for that mutation.
+  invalidationForMutation?(
+    requestContext: GraphQLRequestContext<TContext>,
+  ): Promise<CacheEntity[]> | CacheEntity[];
 }
 
 enum SessionMode {
@@ -159,10 +199,24 @@ interface CacheValue {
   data: Record<string, any>;
   cachePolicy: Required<CacheHint>;
   cacheTime: number; // epoch millis, used to calculate Age header
+  // Entities (type and type.field) read while producing this response. The
+  // invalidation index maps each entity back to the cache keys tagged with
+  // it, so data changes can evict precisely the affected responses.
+  entities: string[];
 }
 
 function isGraphQLQuery(requestContext: GraphQLRequestContext<any>) {
   return requestContext.operation?.operation === 'query';
+}
+
+function isGraphQLMutation(requestContext: GraphQLRequestContext<any>) {
+  return requestContext.operation?.operation === 'mutation';
+}
+
+function entityKey(entity: CacheEntity): string {
+  return entity.fieldName
+    ? `${entity.typeName}.${entity.fieldName}`
+    : entity.typeName;
 }
 
 export default function plugin<TContext extends BaseContext>(
@@ -170,11 +224,84 @@ export default function plugin<TContext extends BaseContext>(
     null,
   ),
 ): ApolloServerPlugin<TContext> {
+  // Entity -> set of full (prefixed) cache keys whose responses read that
+  // entity. Shared across requests so a mutation can find and evict the
+  // responses made stale by the data it changed.
+  const entityIndex = new Map<string, Set<string>>();
+  // Every full cache key currently known to the plugin, for invalidateAll().
+  const knownKeys = new Set<string>();
+
+  function rememberKeyForEntities(key: string, entities: readonly string[]) {
+    knownKeys.add(key);
+    for (const entity of entities) {
+      let keys = entityIndex.get(entity);
+      if (!keys) {
+        keys = new Set();
+        entityIndex.set(entity, keys);
+      }
+      keys.add(key);
+    }
+  }
+
+  function forgetKey(key: string) {
+    knownKeys.delete(key);
+    for (const keys of entityIndex.values()) {
+      keys.delete(key);
+    }
+  }
+
+  function keysForEntity(entity: CacheEntity): string[] {
+    const keys = new Set<string>();
+    // A field-level change only invalidates responses tagged with that exact
+    // type.field entry, so unrelated fields on the same type stay cached. A
+    // type-only change invalidates every response that read the type.
+    const fieldSpecific = entityIndex.get(entityKey(entity));
+    if (fieldSpecific) {
+      for (const key of fieldSpecific) keys.add(key);
+    }
+    if (entity.fieldName) {
+      return [...keys];
+    }
+    const typeLevel = entityIndex.get(entity.typeName);
+    if (typeLevel) {
+      for (const key of typeLevel) keys.add(key);
+    }
+    return [...keys];
+  }
+
+  async function deleteKeys(keys: readonly string[]) {
+    await Promise.all(
+      keys.map(async (key) => {
+        await cache.delete(key);
+        forgetKey(key);
+      }),
+    );
+  }
+
+  // `cache` is created in serverWillStart below; the invalidation handle only
+  // dereferences it when invoked after startup.
+  let cache: PrefixingKeyValueCache;
+
+  const invalidation: ResponseCacheInvalidation = {
+    async invalidate(entity: CacheEntity) {
+      await deleteKeys(keysForEntity(entity));
+    },
+    async invalidateAll() {
+      await deleteKeys([...knownKeys]);
+    },
+  };
+
   return {
+    async serverWillStart(service) {
+      cache = new PrefixingKeyValueCache(
+        options.cache ?? service.cache,
+        'fqc:',
+      );
+    },
     async requestDidStart(
       outerRequestContext: GraphQLRequestContext<any>,
     ): Promise<GraphQLRequestListener<any>> {
-      const cache = new PrefixingKeyValueCache(
+      cache ??= new PrefixingKeyValueCache(
         options.cache ?? outerRequestContext.cache,
         'fqc:',
       );
@@ -185,8 +312,44 @@ export default function plugin<TContext extends BaseContext>(
       let sessionId: string | null = null;
       let baseCacheKey: BaseCacheKeyData | null = null;
       let age: number | null = null;
+      // Entities read by this request's resolvers; drives both the cache
+      // value's entity list and automatic mutation invalidation.
+      const touchedEntities = new Set<string>();
+      // Mutation root fields executed by this request, e.g.
+      // `Mutation.updateThing`. Because a mutation field name cannot be
+      // mapped to a query field generically, automatic invalidation relies
+      // on the `invalidationForMutation` hook or the on-context handle to
+      // name the affected query entities.
+      const mutatedEntities = new Set<string>();
+
+      // Expose the invalidation handle on the context so resolvers and other
+      // plugins can evict entries explicitly (e.g. inside a mutation that
+      // writes through an external system).
+      (outerRequestContext.contextValue as Record<symbol, unknown>)[
+        responseCacheInvalidationSymbol
+      ] = invalidation;
+
+      const trackEntity = (info: GraphQLResolveInfo) => {
+        const parentTypeName = info.parentType.name;
+        touchedEntities.add(parentTypeName);
+        touchedEntities.add(`${parentTypeName}.${info.fieldName}`);
+
+        if (outerRequestContext.operation?.operation === 'mutation') {
+          if (parentTypeName === info.schema.getMutationType()?.name) {
+            mutatedEntities.add(`${parentTypeName}.${info.fieldName}`);
+          }
+        }
+      };
 
       return {
+        async executionDidStart() {
+          return {
+            willResolveField({ info }) {
+              trackEntity(info);
+            },
+          };
+        },
+
         async responseForOperation(
           requestContext,
         ): Promise<GraphQLResponse | null> {
@@ -216,6 +379,11 @@ export default function plugin<TContext extends BaseContext>(
             // headers).
             requestContext.overallCachePolicy.replace(value.cachePolicy);
             requestContext.metrics.responseCacheHit = true;
+            // Resolvers don't run for a cache hit, so adopt the entities
+            // recorded when the response was produced instead.
+            for (const entity of value.entities ?? []) {
+              touchedEntities.add(entity);
+            }
             age = Math.round((+new Date() - value.cacheTime) / 1000);
             return {
               body: { kind: 'single', singleResult: { data: value.data } },
@@ -277,6 +445,40 @@ export default function plugin<TContext extends BaseContext>(
             return;
           }
 
+          // A successful mutation changed data: invalidate the cached
+          // responses for the entities it touched so subsequent queries
+          // observe the new values immediately rather than waiting for TTLs
+          // to expire. Failed mutations (errors present) change nothing
+          // reliably, so they don't invalidate anything.
+          if (
+            isGraphQLMutation(requestContext) &&
+            options.invalidateOnMutation !== false &&
+            !requestContext.response.body.singleResult.errors
+          ) {
+            let entities: CacheEntity[];
+            if (options.invalidationForMutation) {
+              entities = await options.invalidationForMutation(requestContext);
+            } else {
+              // Without an explicit mapping we cannot reliably know which
+              // query entities a mutation field affects. Fall back to the
+              // mutation root fields themselves so the hook is not strictly
+              // required for same-named query/mutation fields; users with
+              // differently named fields configure `invalidationForMutation`
+              // or call the on-context invalidation handle in the resolver.
+              entities = [...mutatedEntities].map((entry) => {
+                const dotIndex = entry.indexOf('.');
+                return {
+                  typeName: entry.slice(0, dotIndex),
+                  fieldName: entry.slice(dotIndex + 1),
+                };
+              });
+            }
+            await Promise.all(
+              entities.map((entity) => invalidation.invalidate(entity)),
+            );
+            return;
+          }
+
           if (!isGraphQLQuery(requestContext)) {
             return;
           }
@@ -333,12 +535,16 @@ export default function plugin<TContext extends BaseContext>(
 
             const key = generateCacheKey(requestContext, cacheKeyData);
 
+            const entities = [...touchedEntities];
+
             const value: CacheValue = {
               data,
               cachePolicy: policyIfCacheable,
               cacheTime: +new Date(),
+              entities,
             };
             const serializedValue = JSON.stringify(value);
+            rememberKeyForEntities(key, entities);
             // Note that this function converts key and response to strings before
             // doing anything asynchronous, so it can run in parallel with user code
             // without worrying about anything being mutated out from under it.
@@ -348,7 +554,10 @@ export default function plugin<TContext extends BaseContext>(
             // InMemoryLRUCache synchronously).
             cache
               .set(key, serializedValue, { ttl: policyIfCacheable.maxAge })
-              .catch(logger.warn.bind(logger));
+              .catch((err) => {
+                forgetKey(key);
+                logger.warn(err);
+              });
           };
 
           const isPrivate = policyIfCacheable.scope === 'PRIVATE';

@@ -70,6 +70,7 @@ import { HeaderMap } from './utils/HeaderMap.js';
 import { UnreachableCaseError } from './utils/UnreachableCaseError.js';
 import { computeCoreSchemaHash } from './utils/computeCoreSchemaHash.js';
 import { isDefined } from './utils/isDefined.js';
+import { PersistedQueryRegistry } from './utils/persistedQueryRegistry.js';
 import { SchemaManager } from './utils/schemaManager.js';
 import {
   NoIntrospection,
@@ -146,9 +147,12 @@ export interface ApolloServerInternals<TContext extends BaseContext> {
     error: unknown,
   ) => GraphQLFormattedError;
   includeStacktraceInErrorResponses: boolean;
-  persistedQueries?: WithRequired<PersistedQueryOptions, 'cache'>;
+  persistedQueries?: WithRequired<PersistedQueryOptions, 'cache'> & {
+    registry: PersistedQueryRegistry;
+  };
   nodeEnv: string;
   allowBatchedHttpRequests: boolean;
+  batch: { operationTimeoutMs?: number };
   apolloConfig: ApolloConfig;
   plugins: ApolloServerPlugin<TContext>[];
   parseOptions: ParseOptions;
@@ -311,15 +315,26 @@ export class ApolloServer<in out TContext extends BaseContext = BaseContext> {
       persistedQueries:
         config.persistedQueries === false
           ? undefined
-          : {
-              ...config.persistedQueries,
-              cache: new PrefixingKeyValueCache(
+          : (() => {
+              const cache = new PrefixingKeyValueCache(
                 config.persistedQueries?.cache ?? this.cache,
                 APQ_CACHE_PREFIX,
-              ),
-            },
+              );
+              return {
+                ...config.persistedQueries,
+                cache,
+                registry: new PersistedQueryRegistry({
+                  cache,
+                  ttl: config.persistedQueries?.ttl,
+                  logger: this.logger,
+                }),
+              };
+            })(),
       nodeEnv,
       allowBatchedHttpRequests: config.allowBatchedHttpRequests ?? false,
+      batch: {
+        operationTimeoutMs: config.batch?.operationTimeoutMs,
+      },
       apolloConfig,
       // Note that more plugins can be added before `start()` with `addPlugin()`
       // (eg, plugins that want to take this ApolloServer as an argument), and
